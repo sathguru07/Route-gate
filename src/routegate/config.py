@@ -1,0 +1,42 @@
+"""Application settings loaded from environment variables / .env."""
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for RouteGate."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Local provider (Ollama or any OpenAI-compatible local endpoint)
+    local_base_url: str = "http://localhost:11434/v1"
+    local_default_model: str = "llama3.2"
+    local_api_key: str = ""
+
+    # Frontier provider (OpenAI or any OpenAI-compatible cloud endpoint)
+    frontier_base_url: str = "https://api.openai.com/v1"
+    frontier_api_key: str = ""
+    frontier_default_model: str = "gpt-4o-mini"
+
+    # Upstream HTTP client settings
+    upstream_timeout_seconds: float = Field(default=60.0, gt=0.0)
+
+    # SQLite telemetry database path
+    routegate_db_path: str = "routegate.db"
+
+    # Fallback frontier pricing (USD per 1M tokens) when a model is not in the table
+    frontier_default_input_cost_per_1m: float = Field(default=0.15, ge=0.0)
+    frontier_default_output_cost_per_1m: float = Field(default=0.60, ge=0.0)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()

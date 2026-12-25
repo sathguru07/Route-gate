@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# RouteGate local SQLite telemetry DB
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
