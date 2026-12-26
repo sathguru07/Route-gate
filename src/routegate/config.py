@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     frontier_default_input_cost_per_1m: float = Field(default=0.15, ge=0.0)
     frontier_default_output_cost_per_1m: float = Field(default=0.60, ge=0.0)
 
+    # v0.2 resilience & caching defaults
+    enable_fallback: bool = False
+    enable_cache: bool = True
+    cache_ttl_seconds: int = Field(default=300, ge=0)
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
