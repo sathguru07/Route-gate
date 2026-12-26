@@ -1,4 +1,4 @@
-"""Async SQLite telemetry logger for RouteGate."""
+"""Async SQLite telemetry logger and aggregate stats for RouteGate."""
 
 import asyncio
 from datetime import datetime, timezone
@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS requests (
     prompt_tokens INTEGER NOT NULL,
     completion_tokens INTEGER NOT NULL,
     estimated_cost_usd REAL NOT NULL,
-    status_code INTEGER NOT NULL
+    status_code INTEGER NOT NULL,
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    fallback_used INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -35,8 +37,26 @@ INSERT INTO requests (
     prompt_tokens,
     completion_tokens,
     estimated_cost_usd,
-    status_code
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+    status_code,
+    cache_hit,
+    fallback_used
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+"""
+
+STATS_QUERY_SQL = """
+SELECT
+    COUNT(*) AS total_requests,
+    COALESCE(SUM(CASE WHEN tier = 'local' THEN 1 ELSE 0 END), 0) AS local_requests,
+    COALESCE(SUM(CASE WHEN tier = 'frontier' THEN 1 ELSE 0 END), 0) AS frontier_requests,
+    COALESCE(SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END), 0) AS cache_hits,
+    COALESCE(SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END), 0) AS fallback_count,
+    COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS error_requests,
+    AVG(ttft_ms) AS avg_ttft_ms,
+    AVG(total_latency_ms) AS avg_latency_ms,
+    COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+    COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd
+FROM requests;
 """
 
 
@@ -54,6 +74,24 @@ class TelemetryRecord(BaseModel):
     completion_tokens: int = Field(default=0, ge=0)
     estimated_cost_usd: float = Field(default=0.0, ge=0.0)
     status_code: int
+    cache_hit: bool = False
+    fallback_used: bool = False
+
+
+class TelemetryStats(BaseModel):
+    """Aggregate summary metrics returned by GET /v1/stats."""
+
+    total_requests: int = 0
+    local_requests: int = 0
+    frontier_requests: int = 0
+    cache_hits: int = 0
+    fallback_count: int = 0
+    error_requests: int = 0
+    avg_ttft_ms: float | None = None
+    avg_latency_ms: float | None = None
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_cost_usd: float = 0.0
 
 
 class TelemetryLogger:
@@ -70,7 +108,7 @@ class TelemetryLogger:
         return self._db_path
 
     async def initialize(self) -> None:
-        """Open the SQLite connection and ensure the requests table exists."""
+        """Open the SQLite connection, create table, and apply v0.2 migrations."""
         if self._conn is not None:
             return
 
@@ -82,7 +120,23 @@ class TelemetryLogger:
         self._conn = await aiosqlite.connect(self._db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute(CREATE_REQUESTS_TABLE_SQL)
+        await self._migrate_schema()
         await self._conn.commit()
+
+    async def _migrate_schema(self) -> None:
+        """Safely add v0.2 columns to pre-existing v0.1 SQLite databases."""
+        assert self._conn is not None
+        async with self._conn.execute("PRAGMA table_info(requests);") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+
+        if "cache_hit" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN cache_hit INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "fallback_used" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN fallback_used INTEGER NOT NULL DEFAULT 0;"
+            )
 
     async def log(self, record: TelemetryRecord) -> None:
         """Insert a single TelemetryRecord into SQLite."""
@@ -103,6 +157,8 @@ class TelemetryLogger:
                     record.completion_tokens,
                     record.estimated_cost_usd,
                     record.status_code,
+                    int(record.cache_hit),
+                    int(record.fallback_used),
                 ),
             )
             await self._conn.commit()
@@ -120,6 +176,41 @@ class TelemetryLogger:
             ) as cursor:
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]
+
+    async def get_stats(self) -> TelemetryStats:
+        """Return aggregate statistics across all logged requests."""
+        async with self._lock:
+            if self._conn is None:
+                await self.initialize()
+            assert self._conn is not None
+
+            async with self._conn.execute(STATS_QUERY_SQL) as cursor:
+                row = await cursor.fetchone()
+
+            if row is None or int(row["total_requests"]) == 0:
+                return TelemetryStats()
+
+            return TelemetryStats(
+                total_requests=int(row["total_requests"]),
+                local_requests=int(row["local_requests"]),
+                frontier_requests=int(row["frontier_requests"]),
+                cache_hits=int(row["cache_hits"]),
+                fallback_count=int(row["fallback_count"]),
+                error_requests=int(row["error_requests"]),
+                avg_ttft_ms=(
+                    round(float(row["avg_ttft_ms"]), 3)
+                    if row["avg_ttft_ms"] is not None
+                    else None
+                ),
+                avg_latency_ms=(
+                    round(float(row["avg_latency_ms"]), 3)
+                    if row["avg_latency_ms"] is not None
+                    else None
+                ),
+                total_prompt_tokens=int(row["total_prompt_tokens"]),
+                total_completion_tokens=int(row["total_completion_tokens"]),
+                total_cost_usd=round(float(row["total_cost_usd"]), 8),
+            )
 
     async def close(self) -> None:
         """Close the underlying SQLite connection."""
