@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables / .env."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -39,6 +40,10 @@ class Settings(BaseSettings):
     enable_fallback: bool = False
     enable_cache: bool = True
     cache_ttl_seconds: int = Field(default=300, ge=0)
+
+    # v0.3 automatic smart routing defaults
+    default_routing_mode: Literal["auto", "local", "frontier"] = "auto"
+    router_frontier_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 @lru_cache(maxsize=1)

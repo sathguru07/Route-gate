@@ -1,4 +1,4 @@
-"""FastAPI application exposing OpenAI-compatible proxy, stats, cache & fallback."""
+"""FastAPI application exposing OpenAI-compatible proxy, smart routing, stats & cache."""
 
 import time
 from collections.abc import AsyncIterator
@@ -11,6 +11,7 @@ from routegate import __version__
 from routegate.cache import ResponseCache, build_cache_key
 from routegate.config import Settings, get_settings
 from routegate.providers import BaseProvider, FrontierProvider, LocalProvider
+from routegate.routing import HeuristicRouter, RoutingDecision
 from routegate.schemas import ChatCompletionRequest, Tier
 from routegate.telemetry import (
     TelemetryLogger,
@@ -22,26 +23,38 @@ from routegate.telemetry import (
 FALLBACK_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 
 
-def resolve_tier(
+def resolve_routing_decision(
+    *,
+    body: ChatCompletionRequest,
     header_tier: str | None,
     query_tier: str | None,
-) -> Tier:
-    """Resolve routing tier from header or query param, defaulting to local."""
+    default_mode: str,
+    router: HeuristicRouter,
+) -> RoutingDecision:
+    """Resolve tier from explicit header/query ('local'|'frontier') or smart router ('auto')."""
     raw = header_tier if header_tier is not None else query_tier
-    if raw is None or not raw.strip():
-        return Tier.LOCAL
+    mode = default_mode if (raw is None or not raw.strip()) else raw.strip().lower()
 
-    normalized = raw.strip().lower()
+    if mode == "auto":
+        return router.decide(body)
+
     try:
-        return Tier(normalized)
+        explicit_tier = Tier(mode)
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
             detail=(
                 f"Invalid x-routegate-tier '{raw}'. "
-                "Expected 'local' or 'frontier'."
+                "Expected 'auto', 'local', or 'frontier'."
             ),
         ) from exc
+
+    return RoutingDecision(
+        tier=explicit_tier,
+        score=0.0 if explicit_tier == Tier.LOCAL else 1.0,
+        reason=f"explicit:{explicit_tier.value}",
+        signals=["explicit_tier"],
+    )
 
 
 def parse_bool_header(
@@ -69,6 +82,13 @@ def opposite_tier(tier: Tier) -> Tier:
     return Tier.FRONTIER if tier == Tier.LOCAL else Tier.LOCAL
 
 
+def normalize_auto_model(body: ChatCompletionRequest) -> ChatCompletionRequest:
+    """Treat model='auto' as omitted so the chosen tier uses its default model."""
+    if body.model is not None and body.model.strip().lower() == "auto":
+        return body.model_copy(update={"model": None})
+    return body
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -76,6 +96,7 @@ def create_app(
     frontier_provider: BaseProvider | None = None,
     telemetry_logger: TelemetryLogger | None = None,
     response_cache: ResponseCache | None = None,
+    router: HeuristicRouter | None = None,
 ) -> FastAPI:
     """Build and configure the RouteGate FastAPI application."""
     cfg = settings or get_settings()
@@ -87,6 +108,9 @@ def create_app(
     cache = response_cache or ResponseCache(
         cfg.routegate_db_path,
         ttl_seconds=cfg.cache_ttl_seconds,
+    )
+    smart_router = router or HeuristicRouter(
+        frontier_threshold=cfg.router_frontier_threshold
     )
 
     @asynccontextmanager
@@ -104,13 +128,14 @@ def create_app(
     app = FastAPI(
         title="RouteGate",
         version=__version__,
-        description="OpenAI-compatible LLM proxy and telemetry logger.",
+        description="OpenAI-compatible LLM proxy with smart routing, caching, fallback & telemetry.",
         lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.providers = providers
     app.state.telemetry = telemetry
     app.state.cache = cache
+    app.state.router = smart_router
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -119,6 +144,21 @@ def create_app(
     @app.get("/v1/stats", response_model=TelemetryStats)
     async def stats() -> TelemetryStats:
         return await telemetry.get_stats()
+
+    @app.post("/v1/route/preview", response_model=RoutingDecision)
+    async def preview_route(
+        body: ChatCompletionRequest,
+        header_tier: str | None = Header(default=None, alias="x-routegate-tier"),
+        query_tier: str | None = Query(default=None, alias="x-routegate-tier"),
+    ) -> RoutingDecision:
+        """Dry-run the smart router without calling any upstream LLM."""
+        return resolve_routing_decision(
+            body=body,
+            header_tier=header_tier,
+            query_tier=query_tier,
+            default_mode=cfg.default_routing_mode,
+            router=smart_router,
+        )
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -132,7 +172,15 @@ def create_app(
             default=None, alias="x-routegate-cache"
         ),
     ) -> Response:
-        primary_tier = resolve_tier(header_tier=header_tier, query_tier=query_tier)
+        decision = resolve_routing_decision(
+            body=body,
+            header_tier=header_tier,
+            query_tier=query_tier,
+            default_mode=cfg.default_routing_mode,
+            router=smart_router,
+        )
+        primary_tier = decision.tier
+        effective_body = normalize_auto_model(body)
         fallback_enabled = parse_bool_header(
             header_fallback,
             default=cfg.enable_fallback,
@@ -144,9 +192,9 @@ def create_app(
             header_name="x-routegate-cache",
         )
 
-        if not body.stream:
-            cache_eligible = cache_enabled and body.temperature == 0.0
-            resolved_model = body.model or (
+        if not effective_body.stream:
+            cache_eligible = cache_enabled and effective_body.temperature == 0.0
+            resolved_model = effective_body.model or (
                 cfg.local_default_model
                 if primary_tier == Tier.LOCAL
                 else cfg.frontier_default_model
@@ -155,7 +203,7 @@ def create_app(
                 build_cache_key(
                     tier=primary_tier,
                     resolved_model=resolved_model,
-                    request=body,
+                    request=effective_body,
                 )
                 if cache_eligible
                 else None
@@ -180,22 +228,28 @@ def create_app(
                             status_code=200,
                             cache_hit=True,
                             fallback_used=False,
+                            route_reason=decision.reason,
                         )
                     )
                     return JSONResponse(
                         content=cached.payload,
                         status_code=200,
-                        headers={"x-routegate-cache": "HIT"},
+                        headers={
+                            "x-routegate-cache": "HIT",
+                            "x-routegate-tier-used": cached.tier.value,
+                            "x-routegate-route-reason": decision.reason,
+                            "x-routegate-route-score": str(decision.score),
+                        },
                     )
 
             active_tier = primary_tier
             fallback_used = False
-            result = await providers[active_tier].chat_completion(body)
+            result = await providers[active_tier].chat_completion(effective_body)
 
             if fallback_enabled and result.status_code in FALLBACK_STATUS_CODES:
                 active_tier = opposite_tier(primary_tier)
                 fallback_used = True
-                fallback_body = body.model_copy(update={"model": None})
+                fallback_body = effective_body.model_copy(update={"model": None})
                 result = await providers[active_tier].chat_completion(
                     fallback_body
                 )
@@ -220,10 +274,15 @@ def create_app(
                     status_code=result.status_code,
                     cache_hit=False,
                     fallback_used=fallback_used,
+                    route_reason=decision.reason,
                 )
             )
 
-            response_headers: dict[str, str] = {}
+            response_headers: dict[str, str] = {
+                "x-routegate-tier-used": active_tier.value,
+                "x-routegate-route-reason": decision.reason,
+                "x-routegate-route-score": str(decision.score),
+            }
             if cache_key is not None and result.status_code == 200:
                 await cache.set(
                     cache_key=cache_key,
@@ -246,7 +305,9 @@ def create_app(
         # Streaming path
         active_tier = primary_tier
         fallback_used = False
-        opened = await providers[active_tier].stream_chat_completion(body)
+        opened = await providers[active_tier].stream_chat_completion(
+            effective_body
+        )
 
         if (
             opened.stream is None
@@ -255,7 +316,7 @@ def create_app(
         ):
             active_tier = opposite_tier(primary_tier)
             fallback_used = True
-            fallback_body = body.model_copy(update={"model": None})
+            fallback_body = effective_body.model_copy(update={"model": None})
             opened = await providers[active_tier].stream_chat_completion(
                 fallback_body
             )
@@ -273,9 +334,16 @@ def create_app(
                     status_code=opened.status_code,
                     cache_hit=False,
                     fallback_used=fallback_used,
+                    route_reason=decision.reason,
                 )
             )
-            error_headers = {"x-routegate-fallback": "true"} if fallback_used else {}
+            error_headers: dict[str, str] = {
+                "x-routegate-tier-used": active_tier.value,
+                "x-routegate-route-reason": decision.reason,
+                "x-routegate-route-score": str(decision.score),
+            }
+            if fallback_used:
+                error_headers["x-routegate-fallback"] = "true"
             return JSONResponse(
                 content=opened.error_payload or {},
                 status_code=opened.status_code,
@@ -314,12 +382,16 @@ def create_app(
                         status_code=metrics.status_code,
                         cache_hit=False,
                         fallback_used=fallback_used,
+                        route_reason=decision.reason,
                     )
                 )
 
         stream_headers = {
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+            "x-routegate-tier-used": active_tier.value,
+            "x-routegate-route-reason": decision.reason,
+            "x-routegate-route-score": str(decision.score),
         }
         if fallback_used:
             stream_headers["x-routegate-fallback"] = "true"
