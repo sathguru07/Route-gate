@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS requests (
     estimated_cost_usd REAL NOT NULL,
     status_code INTEGER NOT NULL,
     cache_hit INTEGER NOT NULL DEFAULT 0,
-    fallback_used INTEGER NOT NULL DEFAULT 0
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    route_reason TEXT NOT NULL DEFAULT 'explicit'
 );
 """
 
@@ -39,8 +40,9 @@ INSERT INTO requests (
     estimated_cost_usd,
     status_code,
     cache_hit,
-    fallback_used
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    fallback_used,
+    route_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 """
 
 STATS_QUERY_SQL = """
@@ -76,6 +78,7 @@ class TelemetryRecord(BaseModel):
     status_code: int
     cache_hit: bool = False
     fallback_used: bool = False
+    route_reason: str = "explicit"
 
 
 class TelemetryStats(BaseModel):
@@ -137,6 +140,10 @@ class TelemetryLogger:
             await self._conn.execute(
                 "ALTER TABLE requests ADD COLUMN fallback_used INTEGER NOT NULL DEFAULT 0;"
             )
+        if "route_reason" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN route_reason TEXT NOT NULL DEFAULT 'explicit';"
+            )
 
     async def log(self, record: TelemetryRecord) -> None:
         """Insert a single TelemetryRecord into SQLite."""
@@ -159,6 +166,7 @@ class TelemetryLogger:
                     record.status_code,
                     int(record.cache_hit),
                     int(record.fallback_used),
+                    record.route_reason,
                 ),
             )
             await self._conn.commit()
