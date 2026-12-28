@@ -100,3 +100,11 @@ class ChatCompletionChunk(BaseModel):
     model: str
     choices: list[ChatCompletionChunkChoice]
     usage: Usage | None = None
+
+
+class FeedbackRequest(BaseModel):
+    """Quality feedback submitted for a completed RouteGate request."""
+
+    request_id: str = Field(..., min_length=1)
+    score: float = Field(..., ge=0.0, le=1.0)
+    comment: str | None = None
