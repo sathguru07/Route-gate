@@ -42,8 +42,12 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = Field(default=300, ge=0)
 
     # v0.3 automatic smart routing defaults
-    default_routing_mode: Literal["auto", "local", "frontier"] = "auto"
+    default_routing_mode: Literal["auto", "bandit", "local", "frontier"] = "auto"
     router_frontier_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+
+    # v0.4 contextual bandit defaults
+    bandit_exploration_c: float = Field(default=1.0, ge=0.0)
+    bandit_cost_penalty: float = Field(default=0.15, ge=0.0, le=1.0)
 
 
 @lru_cache(maxsize=1)

@@ -1,6 +1,7 @@
 """Async SQLite telemetry logger and aggregate stats for RouteGate."""
 
 import asyncio
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,10 @@ CREATE TABLE IF NOT EXISTS requests (
     status_code INTEGER NOT NULL,
     cache_hit INTEGER NOT NULL DEFAULT 0,
     fallback_used INTEGER NOT NULL DEFAULT 0,
-    route_reason TEXT NOT NULL DEFAULT 'explicit'
+    route_reason TEXT NOT NULL DEFAULT 'explicit',
+    request_id TEXT NOT NULL DEFAULT '',
+    prompt_bucket TEXT NOT NULL DEFAULT 'low',
+    feedback_score REAL
 );
 """
 
@@ -41,8 +45,11 @@ INSERT INTO requests (
     status_code,
     cache_hit,
     fallback_used,
-    route_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    route_reason,
+    request_id,
+    prompt_bucket,
+    feedback_score
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 """
 
 STATS_QUERY_SQL = """
@@ -79,6 +86,9 @@ class TelemetryRecord(BaseModel):
     cache_hit: bool = False
     fallback_used: bool = False
     route_reason: str = "explicit"
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    prompt_bucket: str = "low"
+    feedback_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class TelemetryStats(BaseModel):
@@ -144,6 +154,18 @@ class TelemetryLogger:
             await self._conn.execute(
                 "ALTER TABLE requests ADD COLUMN route_reason TEXT NOT NULL DEFAULT 'explicit';"
             )
+        if "request_id" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN request_id TEXT NOT NULL DEFAULT '';"
+            )
+        if "prompt_bucket" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN prompt_bucket TEXT NOT NULL DEFAULT 'low';"
+            )
+        if "feedback_score" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN feedback_score REAL;"
+            )
 
     async def log(self, record: TelemetryRecord) -> None:
         """Insert a single TelemetryRecord into SQLite."""
@@ -167,6 +189,9 @@ class TelemetryLogger:
                     int(record.cache_hit),
                     int(record.fallback_used),
                     record.route_reason,
+                    record.request_id,
+                    record.prompt_bucket,
+                    record.feedback_score,
                 ),
             )
             await self._conn.commit()
@@ -184,6 +209,34 @@ class TelemetryLogger:
             ) as cursor:
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]
+
+    async def record_feedback(
+        self, request_id: str, score: float
+    ) -> dict[str, Any] | None:
+        """Attach a feedback_score (0.0-1.0) to an existing request_id and return the row."""
+        async with self._lock:
+            if self._conn is None:
+                await self.initialize()
+            assert self._conn is not None
+
+            async with self._conn.execute(
+                "SELECT * FROM requests WHERE request_id = ? ORDER BY id DESC LIMIT 1",
+                (request_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if row is None:
+                return None
+
+            await self._conn.execute(
+                "UPDATE requests SET feedback_score = ? WHERE id = ?",
+                (score, row["id"]),
+            )
+            await self._conn.commit()
+
+            updated = dict(row)
+            updated["feedback_score"] = score
+            return updated
 
     async def get_stats(self) -> TelemetryStats:
         """Return aggregate statistics across all logged requests."""

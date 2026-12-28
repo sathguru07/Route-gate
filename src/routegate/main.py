@@ -1,18 +1,27 @@
-"""FastAPI application exposing OpenAI-compatible proxy, smart routing, stats & cache."""
+"""FastAPI application exposing OpenAI-compatible proxy, smart/bandit routing, feedback & stats."""
 
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
 from routegate import __version__
 from routegate.cache import ResponseCache, build_cache_key
 from routegate.config import Settings, get_settings
 from routegate.providers import BaseProvider, FrontierProvider, LocalProvider
-from routegate.routing import HeuristicRouter, RoutingDecision
-from routegate.schemas import ChatCompletionRequest, Tier
+from routegate.routing import (
+    BanditArmStats,
+    ContextualBanditRouter,
+    HeuristicRouter,
+    PromptBucket,
+    RoutingDecision,
+    score_to_bucket,
+)
+from routegate.schemas import ChatCompletionRequest, FeedbackRequest, Tier
 from routegate.telemetry import (
     TelemetryLogger,
     TelemetryRecord,
@@ -23,20 +32,36 @@ from routegate.telemetry import (
 FALLBACK_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 
 
-def resolve_routing_decision(
+class FeedbackResponse(BaseModel):
+    """Response returned by POST /v1/feedback after updating bandit weights."""
+
+    request_id: str
+    tier: Tier
+    bucket: PromptBucket
+    score: float
+    arm_stats: BanditArmStats
+
+
+async def resolve_routing_decision(
     *,
     body: ChatCompletionRequest,
     header_tier: str | None,
     query_tier: str | None,
     default_mode: str,
     router: HeuristicRouter,
-) -> RoutingDecision:
-    """Resolve tier from explicit header/query ('local'|'frontier') or smart router ('auto')."""
+    bandit: ContextualBanditRouter,
+) -> tuple[RoutingDecision, PromptBucket]:
+    """Resolve tier from explicit header/query ('local'|'frontier'), 'auto', or 'bandit'."""
     raw = header_tier if header_tier is not None else query_tier
     mode = default_mode if (raw is None or not raw.strip()) else raw.strip().lower()
 
     if mode == "auto":
-        return router.decide(body)
+        decision = router.decide(body)
+        return decision, score_to_bucket(decision.score)
+
+    if mode == "bandit":
+        decision = await bandit.decide(body)
+        return decision, score_to_bucket(decision.score)
 
     try:
         explicit_tier = Tier(mode)
@@ -45,15 +70,19 @@ def resolve_routing_decision(
             status_code=400,
             detail=(
                 f"Invalid x-routegate-tier '{raw}'. "
-                "Expected 'auto', 'local', or 'frontier'."
+                "Expected 'auto', 'bandit', 'local', or 'frontier'."
             ),
         ) from exc
 
-    return RoutingDecision(
-        tier=explicit_tier,
-        score=0.0 if explicit_tier == Tier.LOCAL else 1.0,
-        reason=f"explicit:{explicit_tier.value}",
-        signals=["explicit_tier"],
+    heuristic_score = router.decide(body).score
+    return (
+        RoutingDecision(
+            tier=explicit_tier,
+            score=heuristic_score,
+            reason=f"explicit:{explicit_tier.value}",
+            signals=["explicit_tier"],
+        ),
+        score_to_bucket(heuristic_score),
     )
 
 
@@ -97,6 +126,7 @@ def create_app(
     telemetry_logger: TelemetryLogger | None = None,
     response_cache: ResponseCache | None = None,
     router: HeuristicRouter | None = None,
+    bandit_router: ContextualBanditRouter | None = None,
 ) -> FastAPI:
     """Build and configure the RouteGate FastAPI application."""
     cfg = settings or get_settings()
@@ -112,23 +142,34 @@ def create_app(
     smart_router = router or HeuristicRouter(
         frontier_threshold=cfg.router_frontier_threshold
     )
+    bandit = bandit_router or ContextualBanditRouter(
+        cfg.routegate_db_path,
+        heuristic_router=smart_router,
+        exploration_c=cfg.bandit_exploration_c,
+        cost_penalty=cfg.bandit_cost_penalty,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await telemetry.initialize()
         await cache.initialize()
+        await bandit.initialize()
         try:
             yield
         finally:
             for provider in providers.values():
                 await provider.aclose()
+            await bandit.close()
             await cache.close()
             await telemetry.close()
 
     app = FastAPI(
         title="RouteGate",
         version=__version__,
-        description="OpenAI-compatible LLM proxy with smart routing, caching, fallback & telemetry.",
+        description=(
+            "OpenAI-compatible LLM proxy with heuristic & bandit routing, "
+            "feedback loop, caching, fallback & telemetry."
+        ),
         lifespan=lifespan,
     )
     app.state.settings = cfg
@@ -136,6 +177,7 @@ def create_app(
     app.state.telemetry = telemetry
     app.state.cache = cache
     app.state.router = smart_router
+    app.state.bandit = bandit
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -145,19 +187,56 @@ def create_app(
     async def stats() -> TelemetryStats:
         return await telemetry.get_stats()
 
+    @app.get("/v1/bandit/stats", response_model=list[BanditArmStats])
+    async def bandit_stats() -> list[BanditArmStats]:
+        return await bandit.get_all_arms()
+
     @app.post("/v1/route/preview", response_model=RoutingDecision)
     async def preview_route(
         body: ChatCompletionRequest,
         header_tier: str | None = Header(default=None, alias="x-routegate-tier"),
         query_tier: str | None = Query(default=None, alias="x-routegate-tier"),
     ) -> RoutingDecision:
-        """Dry-run the smart router without calling any upstream LLM."""
-        return resolve_routing_decision(
+        """Dry-run the heuristic or bandit router without calling any upstream LLM."""
+        decision, _bucket = await resolve_routing_decision(
             body=body,
             header_tier=header_tier,
             query_tier=query_tier,
             default_mode=cfg.default_routing_mode,
             router=smart_router,
+            bandit=bandit,
+        )
+        return decision
+
+    @app.post("/v1/feedback", response_model=FeedbackResponse)
+    async def submit_feedback(payload: FeedbackRequest) -> FeedbackResponse:
+        """Record quality feedback for a request_id and update the bandit arm."""
+        row = await telemetry.record_feedback(
+            request_id=payload.request_id,
+            score=payload.score,
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Request '{payload.request_id}' not found.",
+            )
+
+        tier = Tier(row["tier"])
+        raw_bucket = str(row.get("prompt_bucket") or "low")
+        bucket: PromptBucket = (
+            raw_bucket if raw_bucket in ("low", "medium", "high") else "low"  # type: ignore[assignment]
+        )
+        arm_stats = await bandit.update(
+            bucket=bucket,
+            tier=tier,
+            quality_score=payload.score,
+        )
+        return FeedbackResponse(
+            request_id=payload.request_id,
+            tier=tier,
+            bucket=bucket,
+            score=payload.score,
+            arm_stats=arm_stats,
         )
 
     @app.post("/v1/chat/completions")
@@ -172,12 +251,14 @@ def create_app(
             default=None, alias="x-routegate-cache"
         ),
     ) -> Response:
-        decision = resolve_routing_decision(
+        request_id = uuid.uuid4().hex
+        decision, prompt_bucket = await resolve_routing_decision(
             body=body,
             header_tier=header_tier,
             query_tier=query_tier,
             default_mode=cfg.default_routing_mode,
             router=smart_router,
+            bandit=bandit,
         )
         primary_tier = decision.tier
         effective_body = normalize_auto_model(body)
@@ -229,12 +310,15 @@ def create_app(
                             cache_hit=True,
                             fallback_used=False,
                             route_reason=decision.reason,
+                            request_id=request_id,
+                            prompt_bucket=prompt_bucket,
                         )
                     )
                     return JSONResponse(
                         content=cached.payload,
                         status_code=200,
                         headers={
+                            "x-routegate-request-id": request_id,
                             "x-routegate-cache": "HIT",
                             "x-routegate-tier-used": cached.tier.value,
                             "x-routegate-route-reason": decision.reason,
@@ -275,10 +359,13 @@ def create_app(
                     cache_hit=False,
                     fallback_used=fallback_used,
                     route_reason=decision.reason,
+                    request_id=request_id,
+                    prompt_bucket=prompt_bucket,
                 )
             )
 
             response_headers: dict[str, str] = {
+                "x-routegate-request-id": request_id,
                 "x-routegate-tier-used": active_tier.value,
                 "x-routegate-route-reason": decision.reason,
                 "x-routegate-route-score": str(decision.score),
@@ -335,9 +422,12 @@ def create_app(
                     cache_hit=False,
                     fallback_used=fallback_used,
                     route_reason=decision.reason,
+                    request_id=request_id,
+                    prompt_bucket=prompt_bucket,
                 )
             )
             error_headers: dict[str, str] = {
+                "x-routegate-request-id": request_id,
                 "x-routegate-tier-used": active_tier.value,
                 "x-routegate-route-reason": decision.reason,
                 "x-routegate-route-score": str(decision.score),
@@ -383,12 +473,15 @@ def create_app(
                         cache_hit=False,
                         fallback_used=fallback_used,
                         route_reason=decision.reason,
+                        request_id=request_id,
+                        prompt_bucket=prompt_bucket,
                     )
                 )
 
         stream_headers = {
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+            "x-routegate-request-id": request_id,
             "x-routegate-tier-used": active_tier.value,
             "x-routegate-route-reason": decision.reason,
             "x-routegate-route-score": str(decision.score),
