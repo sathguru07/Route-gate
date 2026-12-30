@@ -5,13 +5,16 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from typing import Any
+
 from fastapi import FastAPI, Header, HTTPException, Query, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from routegate import __version__
 from routegate.cache import ResponseCache, build_cache_key
 from routegate.config import Settings, get_settings
+from routegate.dashboard import load_dashboard_html
 from routegate.providers import BaseProvider, FrontierProvider, LocalProvider
 from routegate.routing import (
     BanditArmStats,
@@ -183,9 +186,19 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard() -> HTMLResponse:
+        return HTMLResponse(content=load_dashboard_html())
+
     @app.get("/v1/stats", response_model=TelemetryStats)
     async def stats() -> TelemetryStats:
         return await telemetry.get_stats()
+
+    @app.get("/v1/requests")
+    async def recent_requests(
+        limit: int = Query(default=25, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return await telemetry.fetch_recent(limit=limit)
 
     @app.get("/v1/bandit/stats", response_model=list[BanditArmStats])
     async def bandit_stats() -> list[BanditArmStats]:
