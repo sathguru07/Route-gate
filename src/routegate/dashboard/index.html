@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RouteGate — Live Telemetry &amp; Routing Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121933;
+      --surface-2: #182244;
+      --border: #26335e;
+      --text: #e8eefc;
+      --muted: #93a3c8;
+      --local: #22c55e;
+      --frontier: #8b5cf6;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.45rem;
+      letter-spacing: -0.02em;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--local);
+    }
+    .dot.offline { background: var(--danger); }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    button, .btn-link {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover, .btn-link:hover {
+      background: #213060;
+      border-color: var(--accent);
+    }
+    button.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+    }
+    button.primary:hover { background: #1d4ed8; }
+    button.secondary {
+      background: #1e293b;
+      border-color: #475569;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .kpi-value {
+      font-size: 1.65rem;
+      font-weight: 700;
+      margin-top: 6px;
+    }
+    .kpi-sub {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 18px;
+      margin-bottom: 24px;
+    }
+    @media (max-width: 920px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1.05rem;
+    }
+    textarea, select, input[type="number"] {
+      width: 100%;
+      background: #0c1328;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: inherit;
+      font-size: 0.9rem;
+    }
+    textarea { min-height: 92px; resize: vertical; }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .control-group label {
+      display: block;
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-top: 12px;
+    }
+    .result-box {
+      margin-top: 14px;
+      background: #0c1328;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 0.88rem;
+      display: none;
+    }
+    .result-box.visible { display: block; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.local { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .badge.frontier { background: rgba(139,92,246,0.2); color: #c4b5fd; }
+    .badge.hit { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+    .badge.fallback { background: rgba(245,158,11,0.2); color: #fcd34d; }
+    .badge.ok { background: rgba(34,197,94,0.15); color: #4ade80; }
+    .badge.err { background: rgba(239,68,68,0.2); color: #fca5a5; }
+    .bar-track {
+      width: 100%;
+      height: 8px;
+      background: #1b2547;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0;
+    }
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--local), var(--accent), var(--frontier));
+      transition: width 0.25s ease;
+    }
+    .signal-chip {
+      display: inline-block;
+      margin: 4px 6px 0 0;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .table-wrap { overflow-x: auto; }
+    .mini-btn {
+      padding: 3px 8px;
+      font-size: 0.76rem;
+      margin-right: 4px;
+    }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 8px 0 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      color: #cbd5e1;
+    }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <h1>RouteGate</h1>
+        <span class="pill" id="version-pill">v0.5.0</span>
+        <span class="pill"><span class="dot" id="health-dot"></span><span id="health-text">Checking...</span></span>
+      </div>
+      <div class="header-actions">
+        <button id="refresh-btn">Refresh</button>
+        <a class="btn-link" href="/docs" target="_blank" rel="noopener">Swagger /docs</a>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">Total Requests</div>
+        <div class="kpi-value" id="kpi-total">0</div>
+        <div class="kpi-sub" id="kpi-errors">0 errors</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Local Share</div>
+        <div class="kpi-value" id="kpi-local-pct">0%</div>
+        <div class="kpi-sub" id="kpi-local-count">0 local / 0 frontier</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Cache Hits</div>
+        <div class="kpi-value" id="kpi-cache">0</div>
+        <div class="kpi-sub" id="kpi-cache-rate">0% hit rate</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Fallbacks</div>
+        <div class="kpi-value" id="kpi-fallbacks">0</div>
+        <div class="kpi-sub">auto tier rescues</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Avg TTFT / Latency</div>
+        <div class="kpi-value" id="kpi-ttft">—</div>
+        <div class="kpi-sub" id="kpi-latency">latency: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Total Est. Cost</div>
+        <div class="kpi-value" id="kpi-cost">$0.0000</div>
+        <div class="kpi-sub" id="kpi-tokens">0 tokens</div>
+      </div>
+    </section>
+
+    <section class="two-col">
+      <div class="card">
+        <h2>Interactive Router &amp; Prompt Playground</h2>
+        <textarea id="prompt-input" placeholder="Type any prompt to preview routing or send a live request... (e.g. 'Hello!' vs 'Debug and optimize this SQL query step by step: ```sql SELECT * FROM users ```')"></textarea>
+        <div class="controls">
+          <div class="control-group">
+            <label for="tier-select">Routing Mode (x-routegate-tier)</label>
+            <select id="tier-select">
+              <option value="auto" selected>auto (heuristic)</option>
+              <option value="bandit">bandit (UCB1)</option>
+              <option value="local">local (explicit)</option>
+              <option value="frontier">frontier (explicit)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="temp-input">Temperature (0 = cacheable)</label>
+            <input id="temp-input" type="number" step="0.1" min="0" max="2" value="0" />
+          </div>
+          <div class="control-group">
+            <label for="fallback-select">Fallback on Error</label>
+            <select id="fallback-select">
+              <option value="false" selected>Disabled</option>
+              <option value="true">Enabled</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="secondary" id="preview-btn">Preview Route (Dry Run)</button>
+          <button class="primary" id="send-btn">Send Live Request</button>
+          <span class="muted" id="playground-status" style="font-size:0.82rem;"></span>
+        </div>
+        <div class="result-box" id="playground-result"></div>
+      </div>
+
+      <div class="card">
+        <h2>UCB1 Bandit Arms (Learned Quality)</h2>
+        <p class="muted" style="margin-top:0;font-size:0.82rem;">
+          Submit 👍/👎 feedback below to train each prompt complexity bucket in real time.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Bucket</th>
+                <th>Tier</th>
+                <th>Pulls</th>
+                <th>Mean Reward</th>
+              </tr>
+            </thead>
+            <tbody id="bandit-tbody">
+              <tr><td colspan="4" class="muted">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Recent Requests (SQLite Telemetry)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Tier</th>
+              <th>Model</th>
+              <th>Route Reason</th>
+              <th>TTFT / Total</th>
+              <th>Tokens</th>
+              <th>Cost</th>
+              <th>Status</th>
+              <th>Feedback</th>
+            </tr>
+          </thead>
+          <tbody id="requests-tbody">
+            <tr><td colspan="9" class="muted">Loading...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    function esc(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadHealth() {
+      const dot = document.getElementById("health-dot");
+      const text = document.getElementById("health-text");
+      const ver = document.getElementById("version-pill");
+      try {
+        const res = await fetch("/health");
+        if (!res.ok) throw new Error("Unhealthy");
+        const data = await res.json();
+        dot.classList.remove("offline");
+        text.textContent = "Online";
+        ver.textContent = "v" + (data.version || "0.5.0");
+      } catch {
+        dot.classList.add("offline");
+        text.textContent = "Offline";
+      }
+    }
+
+    async function loadStats() {
+      const res = await fetch("/v1/stats");
+      const s = await res.json();
+      const total = s.total_requests || 0;
+      const localPct = total ? Math.round((s.local_requests / total) * 100) : 0;
+      const cachePct = total ? Math.round((s.cache_hits / total) * 100) : 0;
+
+      document.getElementById("kpi-total").textContent = total;
+      document.getElementById("kpi-errors").textContent = `${s.error_requests} errors`;
+      document.getElementById("kpi-local-pct").textContent = `${localPct}%`;
+      document.getElementById("kpi-local-count").textContent = `${s.local_requests} local / ${s.frontier_requests} frontier`;
+      document.getElementById("kpi-cache").textContent = s.cache_hits;
+      document.getElementById("kpi-cache-rate").textContent = `${cachePct}% hit rate`;
+      document.getElementById("kpi-fallbacks").textContent = s.fallback_count;
+      document.getElementById("kpi-ttft").textContent = s.avg_ttft_ms != null ? `${s.avg_ttft_ms.toFixed(1)} ms` : "—";
+      document.getElementById("kpi-latency").textContent = s.avg_latency_ms != null ? `latency: ${s.avg_latency_ms.toFixed(1)} ms` : "latency: —";
+      document.getElementById("kpi-cost").textContent = `$${(s.total_cost_usd || 0).toFixed(5)}`;
+      document.getElementById("kpi-tokens").textContent = `${(s.total_prompt_tokens || 0) + (s.total_completion_tokens || 0)} total tokens`;
+    }
+
+    async function loadBanditStats() {
+      const res = await fetch("/v1/bandit/stats");
+      const arms = await res.json();
+      const tbody = document.getElementById("bandit-tbody");
+      tbody.innerHTML = arms.map(a => {
+        const pct = Math.round((a.mean_reward || 0) * 100);
+        return `
+          <tr>
+            <td><strong>${esc(a.bucket)}</strong></td>
+            <td><span class="badge ${esc(a.tier)}">${esc(a.tier)}</span></td>
+            <td>${a.pulls}</td>
+            <td>
+              <div>${(a.mean_reward || 0).toFixed(3)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+            </td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function submitFeedback(requestId, score) {
+      const res = await fetch("/v1/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ request_id: requestId, score })
+      });
+      if (res.ok) {
+        await refreshAll();
+      }
+    }
+
+    async function loadRecentRequests() {
+      const res = await fetch("/v1/requests?limit=25");
+      const rows = await res.json();
+      const tbody = document.getElementById("requests-tbody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="9" class="muted">No requests logged yet. Send one above!</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(r => {
+        const timeStr = (r.timestamp || "").replace("T", " ").slice(0, 19);
+        const statusCls = r.status_code >= 400 ? "err" : "ok";
+        const tags = [
+          r.cache_hit ? `<span class="badge hit">HIT</span>` : "",
+          r.fallback_used ? `<span class="badge fallback">FALLBACK</span>` : ""
+        ].filter(Boolean).join(" ");
+
+        let fbCell = `<span class="muted">—</span>`;
+        if (r.feedback_score !== null && r.feedback_score !== undefined) {
+          fbCell = `<strong>${Number(r.feedback_score).toFixed(1)}</strong>`;
+        } else if (r.request_id) {
+          fbCell = `
+            <button class="mini-btn" onclick="submitFeedback('${esc(r.request_id)}', 1.0)">👍</button>
+            <button class="mini-btn" onclick="submitFeedback('${esc(r.request_id)}', 0.0)">👎</button>
+          `;
+        }
+
+        return `
+          <tr>
+            <td class="muted">${esc(timeStr)}</td>
+            <td><span class="badge ${esc(r.tier)}">${esc(r.tier)}</span> ${tags}</td>
+            <td>${esc(r.model)}</td>
+            <td class="muted">${esc(r.route_reason || "explicit")}</td>
+            <td>${r.ttft_ms != null ? Number(r.ttft_ms).toFixed(1) : "—"} / ${Number(r.total_latency_ms).toFixed(1)} ms</td>
+            <td>${r.prompt_tokens} / ${r.completion_tokens}</td>
+            <td>$${Number(r.estimated_cost_usd).toFixed(5)}</td>
+            <td><span class="badge ${statusCls}">${r.status_code}</span></td>
+            <td>${fbCell}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadHealth(), loadStats(), loadBanditStats(), loadRecentRequests()]);
+    }
+
+    document.getElementById("refresh-btn").addEventListener("click", refreshAll);
+
+    document.getElementById("preview-btn").addEventListener("click", async () => {
+      const prompt = document.getElementById("prompt-input").value.trim();
+      const tier = document.getElementById("tier-select").value;
+      const status = document.getElementById("playground-status");
+      const box = document.getElementById("playground-result");
+      if (!prompt) { status.textContent = "Enter a prompt first."; return; }
+      status.textContent = "Previewing...";
+      const res = await fetch("/v1/route/preview", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-routegate-tier": tier
+        },
+        body: JSON.stringify({
+          model: "auto",
+          messages: [{ role: "user", content: prompt }]
+        })
+      });
+      const data = await res.json();
+      status.textContent = "Dry run complete (no LLM called).";
+      const pct = Math.round((data.score || 0) * 100);
+      const chips = (data.signals || []).map(s => `<span class="signal-chip">${esc(s)}</span>`).join("");
+      box.classList.add("visible");
+      box.innerHTML = `
+        <div><strong>Selected Tier:</strong> <span class="badge ${esc(data.tier)}">${esc(data.tier)}</span>
+        &nbsp; <strong>Score:</strong> ${Number(data.score).toFixed(3)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <div class="muted">Reason: ${esc(data.reason)}</div>
+        <div>${chips}</div>
+      `;
+    });
+
+    document.getElementById("send-btn").addEventListener("click", async () => {
+      const prompt = document.getElementById("prompt-input").value.trim();
+      const tier = document.getElementById("tier-select").value;
+      const temp = parseFloat(document.getElementById("temp-input").value || "0");
+      const fallback = document.getElementById("fallback-select").value;
+      const status = document.getElementById("playground-status");
+      const box = document.getElementById("playground-result");
+      if (!prompt) { status.textContent = "Enter a prompt first."; return; }
+      status.textContent = "Sending to RouteGate...";
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-routegate-tier": tier,
+          "x-routegate-fallback": fallback
+        },
+        body: JSON.stringify({
+          model: "auto",
+          temperature: isNaN(temp) ? 0 : temp,
+          messages: [{ role: "user", content: prompt }]
+        })
+      });
+      const data = await res.json();
+      const tierUsed = res.headers.get("x-routegate-tier-used") || tier;
+      const reqId = res.headers.get("x-routegate-request-id") || "";
+      const cacheHdr = res.headers.get("x-routegate-cache") || "";
+      const fbHdr = res.headers.get("x-routegate-fallback") || "";
+      const content = data?.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
+
+      status.textContent = `HTTP ${res.status}`;
+      box.classList.add("visible");
+      box.innerHTML = `
+        <div>
+          <span class="badge ${res.ok ? "ok" : "err"}">HTTP ${res.status}</span>
+          <span class="badge ${esc(tierUsed)}">${esc(tierUsed)}</span>
+          ${cacheHdr ? `<span class="badge hit">CACHE ${esc(cacheHdr)}</span>` : ""}
+          ${fbHdr ? `<span class="badge fallback">FALLBACK</span>` : ""}
+          ${reqId ? `
+            <span style="float:right;">
+              <button class="mini-btn" onclick="submitFeedback('${esc(reqId)}', 1.0)">👍 Good</button>
+              <button class="mini-btn" onclick="submitFeedback('${esc(reqId)}', 0.0)">👎 Poor</button>
+            </span>
+          ` : ""}
+        </div>
+        <pre>${esc(content)}</pre>
+      `;
+      await refreshAll();
+    });
+
+    refreshAll();
+  </script>
+</body>
+</html>
