@@ -1,5 +1,5 @@
 # RouteGate
-
+**Project under progress**
 **OpenAI-compatible adaptive LLM proxy, cost-router, and telemetry gateway with self-healing contextual bandits.**
 
 RouteGate sits between your application and your LLMs (local models like Ollama and cloud frontier APIs like OpenAI). Instead of sending every prompt to an expensive cloud API—or manually switching endpoints—RouteGate automatically routes simple prompts to a free **local** model, escalates complex prompts to a **frontier** model, caches deterministic answers, falls back automatically on upstream failures, and learns from user feedback over time.
