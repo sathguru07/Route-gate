@@ -296,6 +296,11 @@
         <div class="kpi-value" id="kpi-cost">$0.0000</div>
         <div class="kpi-sub" id="kpi-tokens">0 tokens</div>
       </div>
+      <div class="card" style="border-color: rgba(34,197,94,0.45);">
+        <div class="kpi-label" style="color: #4ade80;">Est. Money Saved</div>
+        <div class="kpi-value" id="kpi-saved" style="color: #4ade80;">$0.0000</div>
+        <div class="kpi-sub" id="kpi-saved-sub">0% saved · 0 frontier tokens avoided</div>
+      </div>
     </section>
 
     <section class="two-col">
@@ -368,12 +373,13 @@
               <th>TTFT / Total</th>
               <th>Tokens</th>
               <th>Cost</th>
+              <th>Saved</th>
               <th>Status</th>
               <th>Feedback</th>
             </tr>
           </thead>
           <tbody id="requests-tbody">
-            <tr><td colspan="9" class="muted">Loading...</td></tr>
+            <tr><td colspan="10" class="muted">Loading...</td></tr>
           </tbody>
         </table>
       </div>
@@ -424,6 +430,8 @@
       document.getElementById("kpi-latency").textContent = s.avg_latency_ms != null ? `latency: ${s.avg_latency_ms.toFixed(1)} ms` : "latency: —";
       document.getElementById("kpi-cost").textContent = `$${(s.total_cost_usd || 0).toFixed(5)}`;
       document.getElementById("kpi-tokens").textContent = `${(s.total_prompt_tokens || 0) + (s.total_completion_tokens || 0)} total tokens`;
+      document.getElementById("kpi-saved").textContent = `$${(s.total_savings_usd || 0).toFixed(5)}`;
+      document.getElementById("kpi-saved-sub").textContent = `${(s.savings_pct || 0).toFixed(1)}% saved · ${s.total_saved_frontier_tokens || 0} frontier tokens avoided`;
     }
 
     async function loadBanditStats() {
@@ -462,7 +470,7 @@
       const rows = await res.json();
       const tbody = document.getElementById("requests-tbody");
       if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="9" class="muted">No requests logged yet. Send one above!</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="muted">No requests logged yet. Send one above!</td></tr>`;
         return;
       }
       tbody.innerHTML = rows.map(r => {
@@ -492,6 +500,7 @@
             <td>${r.ttft_ms != null ? Number(r.ttft_ms).toFixed(1) : "—"} / ${Number(r.total_latency_ms).toFixed(1)} ms</td>
             <td>${r.prompt_tokens} / ${r.completion_tokens}</td>
             <td>$${Number(r.estimated_cost_usd).toFixed(5)}</td>
+            <td style="color:#4ade80;">$${Number(r.estimated_savings_usd || 0).toFixed(5)}</td>
             <td><span class="badge ${statusCls}">${r.status_code}</span></td>
             <td>${fbCell}</td>
           </tr>

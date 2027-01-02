@@ -20,8 +20,8 @@ class LocalProvider(OpenAICompatibleProvider):
             tier=Tier.LOCAL,
             base_url=settings.local_base_url,
             default_model=settings.local_default_model,
-            api_key=settings.local_api_key,
+            api_key=settings.effective_local_api_key(),
             timeout_seconds=settings.upstream_timeout_seconds,
-            include_stream_usage=False,
+            include_stream_usage=not settings.is_local_tier_self_hosted(),
             client=client,
         )

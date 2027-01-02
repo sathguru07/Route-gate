@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS requests (
     route_reason TEXT NOT NULL DEFAULT 'explicit',
     request_id TEXT NOT NULL DEFAULT '',
     prompt_bucket TEXT NOT NULL DEFAULT 'low',
-    feedback_score REAL
+    feedback_score REAL,
+    estimated_savings_usd REAL NOT NULL DEFAULT 0.0,
+    saved_frontier_tokens INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -48,8 +50,10 @@ INSERT INTO requests (
     route_reason,
     request_id,
     prompt_bucket,
-    feedback_score
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    feedback_score,
+    estimated_savings_usd,
+    saved_frontier_tokens
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 """
 
 STATS_QUERY_SQL = """
@@ -64,7 +68,9 @@ SELECT
     AVG(total_latency_ms) AS avg_latency_ms,
     COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
     COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
-    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd
+    COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
+    COALESCE(SUM(estimated_savings_usd), 0.0) AS total_savings_usd,
+    COALESCE(SUM(saved_frontier_tokens), 0) AS total_saved_frontier_tokens
 FROM requests;
 """
 
@@ -89,6 +95,8 @@ class TelemetryRecord(BaseModel):
     request_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     prompt_bucket: str = "low"
     feedback_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    estimated_savings_usd: float = Field(default=0.0, ge=0.0)
+    saved_frontier_tokens: int = Field(default=0, ge=0)
 
 
 class TelemetryStats(BaseModel):
@@ -105,6 +113,9 @@ class TelemetryStats(BaseModel):
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    total_savings_usd: float = 0.0
+    total_saved_frontier_tokens: int = 0
+    savings_pct: float = 0.0
 
 
 class TelemetryLogger:
@@ -166,6 +177,14 @@ class TelemetryLogger:
             await self._conn.execute(
                 "ALTER TABLE requests ADD COLUMN feedback_score REAL;"
             )
+        if "estimated_savings_usd" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN estimated_savings_usd REAL NOT NULL DEFAULT 0.0;"
+            )
+        if "saved_frontier_tokens" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE requests ADD COLUMN saved_frontier_tokens INTEGER NOT NULL DEFAULT 0;"
+            )
 
     async def log(self, record: TelemetryRecord) -> None:
         """Insert a single TelemetryRecord into SQLite."""
@@ -192,6 +211,8 @@ class TelemetryLogger:
                     record.request_id,
                     record.prompt_bucket,
                     record.feedback_score,
+                    record.estimated_savings_usd,
+                    record.saved_frontier_tokens,
                 ),
             )
             await self._conn.commit()
@@ -251,6 +272,15 @@ class TelemetryLogger:
             if row is None or int(row["total_requests"]) == 0:
                 return TelemetryStats()
 
+            total_cost = round(float(row["total_cost_usd"]), 8)
+            total_savings = round(float(row["total_savings_usd"]), 8)
+            baseline_total = total_cost + total_savings
+            savings_pct = (
+                round((total_savings / baseline_total) * 100.0, 2)
+                if baseline_total > 0.0
+                else 0.0
+            )
+
             return TelemetryStats(
                 total_requests=int(row["total_requests"]),
                 local_requests=int(row["local_requests"]),
@@ -270,7 +300,10 @@ class TelemetryLogger:
                 ),
                 total_prompt_tokens=int(row["total_prompt_tokens"]),
                 total_completion_tokens=int(row["total_completion_tokens"]),
-                total_cost_usd=round(float(row["total_cost_usd"]), 8),
+                total_cost_usd=total_cost,
+                total_savings_usd=total_savings,
+                total_saved_frontier_tokens=int(row["total_saved_frontier_tokens"]),
+                savings_pct=savings_pct,
             )
 
     async def close(self) -> None:

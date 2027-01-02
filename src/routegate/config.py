@@ -49,6 +49,23 @@ class Settings(BaseSettings):
     bandit_exploration_c: float = Field(default=1.0, ge=0.0)
     bandit_cost_penalty: float = Field(default=0.15, ge=0.0, le=1.0)
 
+    # v0.6 single-key & pass-through auth defaults
+    allow_passthrough_auth: bool = True
+
+    def is_local_tier_self_hosted(self) -> bool:
+        """Return True if Tier 1 (local_base_url) points to a free local/self-hosted server."""
+        from routegate.telemetry.pricing import is_local_url
+
+        return is_local_url(self.local_base_url)
+
+    def effective_local_api_key(self) -> str:
+        """Return Tier 1 API key, automatically reusing FRONTIER_API_KEY for cloud Tier 1."""
+        if self.local_api_key:
+            return self.local_api_key
+        if not self.is_local_tier_self_hosted() and self.frontier_api_key:
+            return self.frontier_api_key
+        return ""
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

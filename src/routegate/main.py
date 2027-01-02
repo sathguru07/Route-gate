@@ -30,6 +30,7 @@ from routegate.telemetry import (
     TelemetryRecord,
     TelemetryStats,
     estimate_cost_usd,
+    estimate_savings_usd,
 )
 
 FALLBACK_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
@@ -119,6 +120,16 @@ def normalize_auto_model(body: ChatCompletionRequest) -> ChatCompletionRequest:
     if body.model is not None and body.model.strip().lower() == "auto":
         return body.model_copy(update={"model": None})
     return body
+
+
+def extract_bearer_token(authorization: str | None) -> str | None:
+    """Extract a Bearer API key from an incoming Authorization header, if present."""
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+        return parts[1].strip()
+    return None
 
 
 def create_app(
@@ -263,8 +274,56 @@ def create_app(
         header_cache: str | None = Header(
             default=None, alias="x-routegate-cache"
         ),
+        authorization: str | None = Header(default=None, alias="authorization"),
     ) -> Response:
         request_id = uuid.uuid4().hex
+        passthrough_key = (
+            extract_bearer_token(authorization)
+            if cfg.allow_passthrough_auth
+            else None
+        )
+        local_is_self_hosted = cfg.is_local_tier_self_hosted()
+
+        def _key_for_tier(tier: Tier) -> str | None:
+            # Never forward a client's cloud API key to a localhost/Ollama server.
+            if tier == Tier.LOCAL and local_is_self_hosted:
+                return None
+            return passthrough_key
+
+        def _compute_cost_and_savings(
+            *,
+            model: str,
+            tier: Tier,
+            prompt_tokens: int,
+            completion_tokens: int,
+            cache_hit: bool,
+        ) -> tuple[float, float, int]:
+            if cache_hit:
+                actual_cost = 0.0
+            else:
+                actual_cost = estimate_cost_usd(
+                    model=model,
+                    tier=tier,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    default_input_per_1m=cfg.frontier_default_input_cost_per_1m,
+                    default_output_per_1m=cfg.frontier_default_output_cost_per_1m,
+                    is_local_endpoint=(tier == Tier.LOCAL and local_is_self_hosted),
+                )
+            savings = estimate_savings_usd(
+                baseline_model=cfg.frontier_default_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                actual_cost_usd=actual_cost,
+                default_input_per_1m=cfg.frontier_default_input_cost_per_1m,
+                default_output_per_1m=cfg.frontier_default_output_cost_per_1m,
+            )
+            saved_tokens = (
+                (prompt_tokens + completion_tokens)
+                if (cache_hit or tier == Tier.LOCAL)
+                else 0
+            )
+            return actual_cost, savings, saved_tokens
         decision, prompt_bucket = await resolve_routing_decision(
             body=body,
             header_tier=header_tier,
@@ -310,6 +369,13 @@ def create_app(
                     lookup_ms = round(
                         (time.perf_counter() - cache_start) * 1000.0, 3
                     )
+                    _, saved_usd, saved_tokens = _compute_cost_and_savings(
+                        model=cached.model,
+                        tier=cached.tier,
+                        prompt_tokens=cached.prompt_tokens,
+                        completion_tokens=cached.completion_tokens,
+                        cache_hit=True,
+                    )
                     await telemetry.log(
                         TelemetryRecord(
                             model=cached.model,
@@ -319,6 +385,8 @@ def create_app(
                             prompt_tokens=cached.prompt_tokens,
                             completion_tokens=cached.completion_tokens,
                             estimated_cost_usd=0.0,
+                            estimated_savings_usd=saved_usd,
+                            saved_frontier_tokens=saved_tokens,
                             status_code=200,
                             cache_hit=True,
                             fallback_used=False,
@@ -341,23 +409,26 @@ def create_app(
 
             active_tier = primary_tier
             fallback_used = False
-            result = await providers[active_tier].chat_completion(effective_body)
+            result = await providers[active_tier].chat_completion(
+                effective_body,
+                api_key_override=_key_for_tier(active_tier),
+            )
 
             if fallback_enabled and result.status_code in FALLBACK_STATUS_CODES:
                 active_tier = opposite_tier(primary_tier)
                 fallback_used = True
                 fallback_body = effective_body.model_copy(update={"model": None})
                 result = await providers[active_tier].chat_completion(
-                    fallback_body
+                    fallback_body,
+                    api_key_override=_key_for_tier(active_tier),
                 )
 
-            cost_usd = estimate_cost_usd(
+            cost_usd, saved_usd, saved_tokens = _compute_cost_and_savings(
                 model=result.model,
                 tier=active_tier,
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
-                default_input_per_1m=cfg.frontier_default_input_cost_per_1m,
-                default_output_per_1m=cfg.frontier_default_output_cost_per_1m,
+                cache_hit=False,
             )
             await telemetry.log(
                 TelemetryRecord(
@@ -368,6 +439,8 @@ def create_app(
                     prompt_tokens=result.prompt_tokens,
                     completion_tokens=result.completion_tokens,
                     estimated_cost_usd=cost_usd,
+                    estimated_savings_usd=saved_usd,
+                    saved_frontier_tokens=saved_tokens,
                     status_code=result.status_code,
                     cache_hit=False,
                     fallback_used=fallback_used,
@@ -406,7 +479,8 @@ def create_app(
         active_tier = primary_tier
         fallback_used = False
         opened = await providers[active_tier].stream_chat_completion(
-            effective_body
+            effective_body,
+            api_key_override=_key_for_tier(active_tier),
         )
 
         if (
@@ -418,7 +492,8 @@ def create_app(
             fallback_used = True
             fallback_body = effective_body.model_copy(update={"model": None})
             opened = await providers[active_tier].stream_chat_completion(
-                fallback_body
+                fallback_body,
+                api_key_override=_key_for_tier(active_tier),
             )
 
         if opened.stream is None:
@@ -461,13 +536,12 @@ def create_app(
                 async for chunk in upstream_stream:
                     yield chunk
             finally:
-                cost_usd = estimate_cost_usd(
+                cost_usd, saved_usd, saved_tokens = _compute_cost_and_savings(
                     model=metrics.model,
                     tier=active_tier,
                     prompt_tokens=metrics.prompt_tokens,
                     completion_tokens=metrics.completion_tokens,
-                    default_input_per_1m=cfg.frontier_default_input_cost_per_1m,
-                    default_output_per_1m=cfg.frontier_default_output_cost_per_1m,
+                    cache_hit=False,
                 )
                 await telemetry.log(
                     TelemetryRecord(
@@ -482,6 +556,8 @@ def create_app(
                         prompt_tokens=metrics.prompt_tokens,
                         completion_tokens=metrics.completion_tokens,
                         estimated_cost_usd=cost_usd,
+                        estimated_savings_usd=saved_usd,
+                        saved_frontier_tokens=saved_tokens,
                         status_code=metrics.status_code,
                         cache_hit=False,
                         fallback_used=fallback_used,

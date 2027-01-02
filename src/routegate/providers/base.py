@@ -54,13 +54,19 @@ class BaseProvider(ABC):
 
     @abstractmethod
     async def chat_completion(
-        self, request: ChatCompletionRequest
+        self,
+        request: ChatCompletionRequest,
+        *,
+        api_key_override: str | None = None,
     ) -> ProviderResult:
         """Execute a non-streaming chat completion request."""
 
     @abstractmethod
     async def stream_chat_completion(
-        self, request: ChatCompletionRequest
+        self,
+        request: ChatCompletionRequest,
+        *,
+        api_key_override: str | None = None,
     ) -> StreamOpenResult:
         """Open a streaming SSE chat completion request."""
 
@@ -98,10 +104,13 @@ class OpenAICompatibleProvider(BaseProvider):
         """Full chat completions URL."""
         return f"{self._base_url}/chat/completions"
 
-    def _build_headers(self) -> dict[str, str]:
+    def _build_headers(
+        self, api_key_override: str | None = None
+    ) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        effective_key = api_key_override if api_key_override else self._api_key
+        if effective_key:
+            headers["Authorization"] = f"Bearer {effective_key}"
         return headers
 
     def _build_payload(
@@ -135,14 +144,17 @@ class OpenAICompatibleProvider(BaseProvider):
             }
 
     async def chat_completion(
-        self, request: ChatCompletionRequest
+        self,
+        request: ChatCompletionRequest,
+        *,
+        api_key_override: str | None = None,
     ) -> ProviderResult:
         model, payload = self._build_payload(request, stream=False)
         start = time.perf_counter()
         try:
             response = await self._client.post(
                 self.endpoint_url,
-                headers=self._build_headers(),
+                headers=self._build_headers(api_key_override),
                 json=payload,
             )
         except httpx.TimeoutException as exc:
@@ -193,7 +205,10 @@ class OpenAICompatibleProvider(BaseProvider):
         )
 
     async def stream_chat_completion(
-        self, request: ChatCompletionRequest
+        self,
+        request: ChatCompletionRequest,
+        *,
+        api_key_override: str | None = None,
     ) -> StreamOpenResult:
         model, payload = self._build_payload(request, stream=True)
         metrics = StreamMetrics(model=model)
@@ -203,7 +218,7 @@ class OpenAICompatibleProvider(BaseProvider):
             http_request = self._client.build_request(
                 "POST",
                 self.endpoint_url,
-                headers=self._build_headers(),
+                headers=self._build_headers(api_key_override),
                 json=payload,
             )
             response = await self._client.send(http_request, stream=True)
